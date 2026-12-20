@@ -21,6 +21,7 @@ from app.schemas.component_group import ComponentGroupCreate, ComponentGroupUpda
 from app.schemas.component_kind import ComponentKindCreate, ComponentKindUpdate
 from app.schemas.monitored_component import MonitoredComponentCreate, MonitoredComponentUpdate
 from app.schemas.project import ProjectCreate, ProjectUpdate
+from app.services.monitoring_service import purge_monitored_component_history
 
 
 class ProjectService:
@@ -215,6 +216,15 @@ class MonitoredComponentService:
         return self._commands.update(component)
 
     def delete(self, component_id: UUID) -> None:
+        component = self.get(component_id)
+        session = self._commands.repository.session
+
+        if component.is_active:
+            component.is_active = False
+            self._commands.update(component)
+
+        purge_monitored_component_history(session, component_id)
+
         component = self.get(component_id)
         self._commands.delete(component)
         self._commands.commit()

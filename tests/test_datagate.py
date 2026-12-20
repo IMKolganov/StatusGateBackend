@@ -14,6 +14,7 @@ from app.services.datagate.matcher import (
     match_servers,
     monitor_common_name,
     normalize_name,
+    removed_linked_components,
     score_pair,
 )
 from app.services.datagate.url_validation import validate_datagate_base_url
@@ -109,7 +110,7 @@ def test_match_servers_fuzzy_by_host_and_name():
     assert buckets.new_servers == []
 
 
-def test_datagate_client_token_and_list_servers():
+def test_datagate_client_token_and_list_servers(monkeypatch: pytest.MonkeyPatch):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/auth/token":
             return httpx.Response(
@@ -134,6 +135,7 @@ def test_datagate_client_token_and_list_servers():
                                 "serverType": 0,
                                 "serverName": "Norway 1",
                                 "apiUrl": "https://n1.example.com:9443/",
+                                "isEnableWss": True,
                                 "isOnline": True,
                                 "isDisabled": False,
                                 "tags": ["tcp"],
@@ -156,6 +158,16 @@ def test_datagate_client_token_and_list_servers():
     assert servers[0].server_name == "Norway 1"
     assert servers[0].check_type == "openvpn"
     assert servers[0].host == "n1.example.com"
+    assert servers[0].is_enable_wss
+
+    def manager(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://n1.example.com:9443/api/proxy"
+        assert "Authorization" not in request.headers
+        return httpx.Response(400, text="WebSocket request required")
+
+    with httpx.Client(transport=httpx.MockTransport(manager)) as manager_client:
+        monkeypatch.setattr(httpx, "stream", manager_client.stream)
+        assert servers[0].preferred_wss_url() == "wss://n1.example.com:9443/api/proxy"
 
 
 def test_datagate_client_download_decodes_base64():
@@ -377,3 +389,37 @@ def test_match_servers_does_not_reassign_already_linked_component():
     assert buckets.matched == []
     assert buckets.new_servers[0].id == 2
     assert buckets.unmatched_local[0].datagate_server_id == 1
+
+
+def test_removed_linked_components_only_missing_ids():
+    kept = LocalVpnComponent(
+        id=uuid4(),
+        name="Cyprus",
+        slug="cyprus",
+        check_type="openvpn",
+        datagate_server_id=1,
+    )
+    gone = LocalVpnComponent(
+        id=uuid4(),
+        name="Helsinki 2",
+        slug="helsinki-2",
+        check_type="openvpn",
+        datagate_server_id=87,
+    )
+    never = LocalVpnComponent(
+        id=uuid4(),
+        name="Manual",
+        slug="manual",
+        check_type="openvpn",
+        datagate_server_id=None,
+    )
+    removed = removed_linked_components([kept, gone, never], {1, 94})
+    assert [c.slug for c in removed] == ["helsinki-2"]
+
+
+def test_import_request_delete_wins_over_deactivate():
+    from app.schemas.datagate import DatagateImportRequest
+
+    payload = DatagateImportRequest(deactivate_removed=True, delete_removed=True)
+    assert payload.delete_removed is True
+    assert payload.deactivate_removed is False

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from app.services.network_enrich import (
     _collect_network_details,
     _enrich_network_metrics,
 )
+from app.services.openvpn_wss import OpenVpnWssBridge
 from app.services.speed_test_config import SpeedTestRunContext
 from app.services.tun_iface import (
     _interface_is_up,
@@ -65,6 +67,7 @@ class OpenVpnSessionHandle:
     log_path: Path
     pid_path: Path
     connect_time_ms: int
+    wss_bridge: OpenVpnWssBridge | None = None
 
 
 @dataclass
@@ -72,15 +75,47 @@ class OpenVpnStartResult:
     handle: OpenVpnSessionHandle | None
     log_tail: str | None = None
     error_message: str | None = None
+    outcome: CheckOutcome = CheckOutcome.TIMEOUT
 
 
-def start_openvpn_persistent_session(component: MonitoredComponent) -> OpenVpnStartResult:
+def start_openvpn_persistent_session(
+    component: MonitoredComponent, *, one_shot: bool = False,
+) -> OpenVpnStartResult:
+    wss_url = (component.check_config or {}).get("wss_url")
     config_text = _config_text(component)
+    with ExitStack() as cleanup:
+        bridge = None
+        if wss_url:
+            try:
+                bridge = OpenVpnWssBridge(config_text, wss_url)
+            except (OSError, ValueError) as exc:
+                return OpenVpnStartResult(
+                    handle=None,
+                    error_message=f"Cannot start OpenVPN WSS proxy: {exc}",
+                    outcome=CheckOutcome.ERROR,
+                )
+            cleanup.callback(bridge.close)
+            config_text = bridge.config_text
+        result = _start_openvpn_session(component, config_text, bridge, one_shot, cleanup)
+        if result.handle is not None:
+            cleanup.pop_all()
+        return result
+
+
+def _start_openvpn_session(
+    component: MonitoredComponent,
+    config_text: str,
+    bridge: OpenVpnWssBridge | None,
+    one_shot: bool,
+    cleanup: ExitStack,
+) -> OpenVpnStartResult:
     netns = netns_name_for_component(component.id)
     tun_dev = tun_name_for_component(component.id)
     ensure_netns(netns)
+    cleanup.callback(delete_netns, netns)
 
     tmpdir = tempfile.mkdtemp(prefix="sg-openvpn-persist-")
+    cleanup.callback(_cleanup_persistent_tmpdir, tmpdir)
     config_path = Path(tmpdir) / "client.ovpn"
     log_path = Path(tmpdir) / "openvpn.log"
     pid_path = Path(tmpdir) / "openvpn.pid"
@@ -116,20 +151,20 @@ def start_openvpn_persistent_session(component: MonitoredComponent) -> OpenVpnSt
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    cleanup.callback(_terminate_process, proc, pid_path)
 
     # Persistent handshakes often need longer than short HTTP-style timeouts.
-    connect_timeout = min(max(component.timeout_seconds, 60), 120)
+    connect_timeout = min(component.timeout_seconds if one_shot else max(component.timeout_seconds, 60), 120)
     iface = _wait_for_tun_interface(timeout=connect_timeout, device=tun_dev)
     connect_time_ms = int((time.perf_counter() - connect_started) * 1000)
     if iface is None:
         log_tail = _read_tail(log_path)
         hint = _vpn_log_hint(log_tail)
         message = "OpenVPN tunnel did not come up in time"
+        if bridge and bridge.last_error:
+            hint = f"WSS proxy: {bridge.last_error}"
         if hint:
             message = f"{message}: {hint}"
-        _terminate_process(proc, pid_path)
-        _cleanup_persistent_tmpdir(tmpdir)
-        delete_netns(netns)
         return OpenVpnStartResult(handle=None, log_tail=log_tail, error_message=message)
 
     addresses = _tun_ipv4_addresses(iface)
@@ -140,9 +175,6 @@ def start_openvpn_persistent_session(component: MonitoredComponent) -> OpenVpnSt
     except subprocess.CalledProcessError as exc:
         log_tail = _read_tail(log_path)
         message = f"Failed to move TUN into netns {netns!r}: {exc}"
-        _terminate_process(proc, pid_path)
-        _cleanup_persistent_tmpdir(tmpdir)
-        delete_netns(netns)
         return OpenVpnStartResult(handle=None, log_tail=log_tail, error_message=message)
 
     # Brief settle: address restore / link state can lag one poll.
@@ -157,9 +189,6 @@ def start_openvpn_persistent_session(component: MonitoredComponent) -> OpenVpnSt
             f"TUN {iface} was not up after moving into netns {netns} "
             f"(addresses={addresses!r}, gateway={gateway!r})"
         )
-        _terminate_process(proc, pid_path)
-        _cleanup_persistent_tmpdir(tmpdir)
-        delete_netns(netns)
         return OpenVpnStartResult(handle=None, log_tail=log_tail, error_message=message)
 
     return OpenVpnStartResult(
@@ -173,14 +202,18 @@ def start_openvpn_persistent_session(component: MonitoredComponent) -> OpenVpnSt
             log_path=log_path,
             pid_path=pid_path,
             connect_time_ms=connect_time_ms,
+            wss_bridge=bridge,
         )
     )
 
 
 def stop_openvpn_persistent_session(handle: OpenVpnSessionHandle) -> None:
-    _terminate_process(handle.proc, handle.pid_path)
-    _cleanup_persistent_tmpdir(handle.tmpdir)
-    delete_netns(handle.netns)
+    with ExitStack() as cleanup:
+        if handle.wss_bridge is not None:
+            cleanup.callback(handle.wss_bridge.close)
+        cleanup.callback(delete_netns, handle.netns)
+        cleanup.callback(_cleanup_persistent_tmpdir, handle.tmpdir)
+        _terminate_process(handle.proc, handle.pid_path)
 
 
 def is_openvpn_persistent_session_up(handle: OpenVpnSessionHandle) -> bool:
@@ -200,12 +233,18 @@ def run_openvpn_persistent_probe(
     *,
     speed_test_context: SpeedTestRunContext,
     session_event: str = "probe",
+    one_shot: bool = False,
 ) -> CheckResult:
     started = time.perf_counter()
     checked_at = datetime.now(UTC)
     probe_url = component.check_url or default_probe_url()
     timeout = component.timeout_seconds
 
+    session_details = (
+        {"connection_mode": ConnectionMode.EPHEMERAL.value}
+        if one_shot
+        else {"connection_mode": ConnectionMode.PERSISTENT.value, "session_event": session_event}
+    )
     if not is_openvpn_persistent_session_up(handle):
         log_tail = _read_tail(handle.log_path)
         return CheckResult(
@@ -217,8 +256,7 @@ def run_openvpn_persistent_probe(
             error_message="OpenVPN tunnel is down",
             details={
                 "check_type": component.check_type,
-                "connection_mode": ConnectionMode.PERSISTENT.value,
-                "session_event": session_event,
+                **session_details,
                 "network": {"connect_time_ms": handle.connect_time_ms},
                 "log_tail": log_tail,
             },
@@ -259,14 +297,13 @@ def run_openvpn_persistent_probe(
         outcome = CheckOutcome.UP.value
         error_message = None
     else:
-        outcome = CheckOutcome.DEGRADED.value
+        outcome = CheckOutcome.DOWN.value if one_shot else CheckOutcome.DEGRADED.value
         error_message = probe.get("error") or "Probe through VPN failed while tunnel is up"
 
     log_tail = _read_tail(handle.log_path)
     details: dict[str, Any] = {
         "check_type": component.check_type,
-        "connection_mode": ConnectionMode.PERSISTENT.value,
-        "session_event": session_event,
+        **session_details,
         "network": network,
     }
     if log_tail:
