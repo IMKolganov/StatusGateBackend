@@ -1,8 +1,16 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.services.openvpn_wss import validate_wss_url
 
 
 class VpnCheckConfig(BaseModel):
     config_text: str = Field(min_length=10, max_length=200_000)
+    wss_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("wss_url")
+    @classmethod
+    def validate_proxy_url(cls, value: str | None) -> str | None:
+        return validate_wss_url(value) if value is not None else None
 
 
 class NetworkSummary(BaseModel):

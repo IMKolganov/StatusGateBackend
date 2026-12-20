@@ -14,9 +14,17 @@ from app.models.datagate_integration import DatagateIntegration
 from app.models.monitored_component import MonitoredComponent
 from app.models.project import Project
 from app.schemas.datagate import DatagateImportRequest
+from app.services.datagate import client as datagate_client
 from app.services.datagate.client import DataGateApiError, DataGateServer
 from app.services.datagate.import_service import DatagateIntegrationService
 from app.services.datagate.secrets import decrypt_client_secret, encrypt_client_secret, is_encrypted_secret
+
+
+@pytest.fixture(autouse=True)
+def mock_wss_probe(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    probe = MagicMock(return_value=None)
+    monkeypatch.setattr(datagate_client, "_manager_supports_wss", probe)
+    return probe
 
 
 def _data(response):
@@ -336,7 +344,15 @@ class TestDatagateImportService:
         assert local.name == original_name
         assert local.datagate_server_id is None
 
-    def test_import_creates_new_server(self, db_session: Session) -> None:
+    @pytest.mark.parametrize(
+        ("wss_advertised", "wss_available", "uses_wss"),
+        [(True, None, True), (False, True, True), (False, False, False), (True, False, False)],
+    )
+    def test_import_creates_new_server(
+        self, db_session: Session, mock_wss_probe: MagicMock,
+        wss_advertised: bool, wss_available: bool | None, uses_wss: bool,
+    ) -> None:
+        mock_wss_probe.return_value = wss_available
         project = Project(name="DataGate", slug="dg3", description=None, is_active=True)
         db_session.add(project)
         db_session.flush()
@@ -357,11 +373,13 @@ class TestDatagateImportService:
             host="cy.example.com",
             proto="udp",
             api_url="https://cy.example.com:9443/",
+            is_enable_wss=wss_advertised,
         )
         mock_client = MagicMock()
         mock_client.list_servers.return_value = [server]
         mock_client.enrich_server.side_effect = lambda s: s
-        mock_client.ensure_config_text.return_value = "client\nproto udp\n"
+        profile = "client\nproto udp\nremote cy.example.com 1194\n"
+        mock_client.ensure_config_text.return_value = profile
 
         service = DatagateIntegrationService(db_session)
         service._client = MagicMock(return_value=mock_client)  # type: ignore[method-assign]
@@ -377,6 +395,38 @@ class TestDatagateImportService:
         assert created.check_type == "openvpn"
         assert created.connection_mode == "persistent"
         assert created.datagate_common_name == "statusgate-dg3-42"
+        assert created.check_url == default_probe_url()
+        assert created.check_url != "https://cy.example.com:9443/"
+        expected_config = {"config_text": profile}
+        if uses_wss:
+            expected_config["wss_url"] = "wss://cy.example.com:9443/api/proxy"
+        assert created.check_config == expected_config
+
+        server.api_url = "https://vpn.example.com/"
+        mock_wss_probe.return_value = True
+        mock_client.ensure_config_text.reset_mock()
+        result = service.import_servers(
+            project.id,
+            DatagateImportRequest(sync_names=False, refresh_configs=False, import_new=False),
+        )
+        assert result.updated == 1
+        assert result.errors == 0
+        mock_client.ensure_config_text.assert_not_called()
+        db_session.refresh(created)
+        assert created.check_config == {
+            "config_text": profile,
+            "wss_url": "wss://vpn.example.com/api/proxy",
+        }
+
+        mock_wss_probe.return_value = False
+        result = service.import_servers(
+            project.id,
+            DatagateImportRequest(sync_names=False, refresh_configs=False, import_new=False),
+        )
+        assert result.errors == 0
+        mock_client.ensure_config_text.assert_not_called()
+        db_session.refresh(created)
+        assert created.check_config == {"config_text": profile}
 
     def test_preview_removed_local_excludes_never_linked_and_active_links(self, db_session: Session) -> None:
         project = Project(name="DataGate", slug="dg-preview", description=None, is_active=True)

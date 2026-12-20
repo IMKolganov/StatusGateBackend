@@ -41,6 +41,7 @@ from app.services.datagate.client import DataGateApiError, DataGateClient, DataG
 from app.services.datagate.matcher import LocalVpnComponent, match_servers, monitor_common_name, removed_linked_components
 from app.services.datagate.secrets import decrypt_client_secret, encrypt_client_secret
 from app.services.datagate.url_validation import validate_datagate_base_url
+from app.services.catalog_service import MonitoredComponentService
 
 logger = logging.getLogger(__name__)
 
@@ -505,6 +506,8 @@ class DatagateIntegrationService:
             try:
                 cn = monitor_common_name(integration.monitor_cn_prefix, project.slug, match.server.id)
                 config_text: str | None = None
+                previous_wss_url = (component.check_config or {}).get("wss_url")
+                wss_url = match.server.preferred_wss_url(previous_wss_url)
                 # Fetch config before mutating ORM state so failures leave the row unchanged.
                 if payload.refresh_configs:
                     config_text = client.ensure_config_text(
@@ -524,6 +527,8 @@ class DatagateIntegrationService:
                 component.datagate_server_id = match.server.id
                 if config_text is not None:
                     component.check_config = {"config_text": config_text}
+                    if wss_url:
+                        component.check_config["wss_url"] = wss_url
                     component.datagate_common_name = cn
                     if match.server.check_type == "openvpn":
                         component.connection_mode = ConnectionMode.PERSISTENT.value
@@ -536,6 +541,15 @@ class DatagateIntegrationService:
                     component.datagate_common_name = cn
                 if not (component.check_url or "").strip():
                     component.check_url = default_probe_url()
+                if component.check_config and previous_wss_url != wss_url:
+                    if config_text is None:
+                        check_config = {**component.check_config}
+                        if wss_url:
+                            check_config["wss_url"] = wss_url
+                        else:
+                            check_config.pop("wss_url", None)
+                        component.check_config = check_config
+                    action_parts.append("configured_wss" if wss_url else "configured_direct")
                 if not action_parts:
                     action_parts.append("linked")
                 self._component_commands.update(component, commit=False)
@@ -589,12 +603,16 @@ class DatagateIntegrationService:
             for server in new_servers:
                 try:
                     cn = monitor_common_name(integration.monitor_cn_prefix, project.slug, server.id)
+                    wss_url = server.preferred_wss_url()
                     config_text = client.ensure_config_text(
                         vpn_server_id=server.id,
                         common_name=cn,
                         external_id=external_id,
                         xray=server.check_type == "xray",
                     )
+                    check_config = {"config_text": config_text}
+                    if wss_url:
+                        check_config["wss_url"] = wss_url
                     max_sort += 10
                     kind_id = XRAY_COMPONENT_KIND_ID if server.check_type == "xray" else OPENVPN_COMPONENT_KIND_ID
                     slug = self._unique_slug(project_id, _preferred_new_slug(server), reserved=reserved_slugs)
@@ -606,7 +624,7 @@ class DatagateIntegrationService:
                         check_url=default_probe_url(),
                         check_method="GET",
                         check_type=server.check_type,
-                        check_config={"config_text": config_text},
+                        check_config=check_config,
                         timeout_seconds=60,
                         connection_mode=(
                             ConnectionMode.PERSISTENT.value

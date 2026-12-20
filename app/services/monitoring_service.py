@@ -10,12 +10,16 @@ from sqlalchemy.orm import Session
 
 from app.models.check_result import CheckResult
 from app.models.connection_event import ConnectionEvent
+from app.models.subscription import Subscription
+from app.models.tunnel_ping_sample import TunnelPingSample
 from app.models.enums import VPN_CHECK_TYPES, ConnectionMode, PERSISTENT_VPN_CHECK_TYPES
 from app.models.monitored_component import MonitoredComponent
 from app.models.monitoring_settings import MONITORING_SETTINGS_ID, MonitoringSettings
 from app.models.project import Project
 from app.services.health_check_service import run_health_check
 from app.services.host_wan_speed import run_host_wan_speed_if_due
+
+HISTORY_DELETE_BATCH_SIZE = 5000
 from app.services.speed_test_config import (
     SpeedTestRunContext,
     effective_speed_test_url_template,
@@ -149,12 +153,49 @@ class CheckResultRepository:
         )
         return self._session.scalar(stmt) or 0
 
+    def delete_batch_for_component(self, component_id: UUID, *, batch_size: int = HISTORY_DELETE_BATCH_SIZE) -> int:
+        id_batch = list(
+            self._session.scalars(
+                select(CheckResult.id)
+                .where(CheckResult.monitored_component_id == component_id)
+                .limit(batch_size)
+            ).all()
+        )
+        if not id_batch:
+            return 0
+        result = self._session.execute(delete(CheckResult).where(CheckResult.id.in_(id_batch)))
+        return cast(CursorResult[Any], result).rowcount or 0
+
+    def delete_all_for_component_batched(
+        self,
+        component_id: UUID,
+        *,
+        batch_size: int = HISTORY_DELETE_BATCH_SIZE,
+        commit_each_batch: bool = False,
+    ) -> int:
+        total_deleted = 0
+        while True:
+            deleted = self.delete_batch_for_component(component_id, batch_size=batch_size)
+            if deleted == 0:
+                break
+            total_deleted += deleted
+            if commit_each_batch:
+                self._session.commit()
+            else:
+                self._session.flush()
+        return total_deleted
+
     def purge_for_component(self, component_id: UUID, *, keep: int = 0) -> tuple[int, int]:
         if keep < 0:
             raise ValueError("keep must be non-negative")
 
         total = self.count_for_component(component_id)
-        if total == 0 or keep >= total:
+        if total == 0:
+            return 0, 0
+        if keep == 0:
+            deleted = self.delete_all_for_component_batched(component_id)
+            return deleted, max(total - deleted, 0)
+        if keep >= total:
             return 0, total
 
         keep_ids = (
@@ -319,3 +360,34 @@ class HealthCheckRunner:
             results.append(self.run_check(component, speed_test_allowed_ids=allowed_speed_ids))
         self._session.commit()
         return results
+
+
+def _drain_check_results(session: Session, component_id: UUID, *, commit_each_batch: bool) -> None:
+    results_repo = CheckResultRepository(session)
+    while True:
+        deleted = results_repo.delete_batch_for_component(component_id)
+        if deleted == 0:
+            break
+        if commit_each_batch:
+            session.commit()
+        else:
+            session.flush()
+
+
+def purge_monitored_component_history(
+    session: Session,
+    component_id: UUID,
+    *,
+    commit_check_result_batches: bool = True,
+) -> None:
+    """Bulk-delete monitoring history so component removal does not rely on slow ORM cascades."""
+    events_repo = ConnectionEventRepository(session)
+
+    _drain_check_results(session, component_id, commit_each_batch=commit_check_result_batches)
+    # Catch rows inserted by an in-flight worker check after deactivation.
+    _drain_check_results(session, component_id, commit_each_batch=commit_check_result_batches)
+
+    events_repo.purge_for_component(component_id)
+    session.execute(delete(TunnelPingSample).where(TunnelPingSample.monitored_component_id == component_id))
+    session.execute(delete(Subscription).where(Subscription.monitored_component_id == component_id))
+    session.flush()

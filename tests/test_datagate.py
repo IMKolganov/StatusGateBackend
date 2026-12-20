@@ -110,7 +110,7 @@ def test_match_servers_fuzzy_by_host_and_name():
     assert buckets.new_servers == []
 
 
-def test_datagate_client_token_and_list_servers():
+def test_datagate_client_token_and_list_servers(monkeypatch: pytest.MonkeyPatch):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/auth/token":
             return httpx.Response(
@@ -135,6 +135,7 @@ def test_datagate_client_token_and_list_servers():
                                 "serverType": 0,
                                 "serverName": "Norway 1",
                                 "apiUrl": "https://n1.example.com:9443/",
+                                "isEnableWss": True,
                                 "isOnline": True,
                                 "isDisabled": False,
                                 "tags": ["tcp"],
@@ -157,6 +158,16 @@ def test_datagate_client_token_and_list_servers():
     assert servers[0].server_name == "Norway 1"
     assert servers[0].check_type == "openvpn"
     assert servers[0].host == "n1.example.com"
+    assert servers[0].is_enable_wss
+
+    def manager(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://n1.example.com:9443/api/proxy"
+        assert "Authorization" not in request.headers
+        return httpx.Response(400, text="WebSocket request required")
+
+    with httpx.Client(transport=httpx.MockTransport(manager)) as manager_client:
+        monkeypatch.setattr(httpx, "stream", manager_client.stream)
+        assert servers[0].preferred_wss_url() == "wss://n1.example.com:9443/api/proxy"
 
 
 def test_datagate_client_download_decodes_base64():

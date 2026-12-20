@@ -396,7 +396,7 @@ class _PersistentOpenVpnWorker(threading.Thread):
         result = CheckResult(
             monitored_component_id=component.id,
             checked_at=checked_at,
-            outcome=CheckOutcome.TIMEOUT.value,
+            outcome=start_result.outcome.value,
             latency_ms=None,
             http_status_code=None,
             error_message=message,
@@ -407,7 +407,7 @@ class _PersistentOpenVpnWorker(threading.Thread):
             component,
             ConnectionEventType.CONNECT_FAILED.value,
             occurred_at=checked_at,
-            outcome=CheckOutcome.TIMEOUT.value,
+            outcome=start_result.outcome.value,
             message=message,
             details=details,
         )

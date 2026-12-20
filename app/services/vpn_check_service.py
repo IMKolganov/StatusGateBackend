@@ -114,6 +114,8 @@ def run_vpn_health_check(
     context = speed_test_context or SpeedTestRunContext.default()
     with _vpn_check_lock:
         if component.check_type == CheckType.OPENVPN.value:
+            if (component.check_config or {}).get("wss_url"):
+                return _run_openvpn_wss_check(component, speed_test_context=context)
             return _run_openvpn_check(component, speed_test_context=context)
         if component.check_type == CheckType.XRAY.value:
             return _run_xray_check(component, speed_test_context=context)
@@ -127,6 +129,41 @@ def _config_text(component: MonitoredComponent) -> str:
     if not isinstance(config_text, str) or not config_text.strip():
         raise ValueError("VPN config_text is required")
     return config_text.strip()
+
+
+def _run_openvpn_wss_check(component: MonitoredComponent, *, speed_test_context: SpeedTestRunContext) -> CheckResult:
+    # Keep the WSS socket on the host uplink while running probes in the tunnel netns.
+    started = time.perf_counter()
+    checked_at = datetime.now(UTC)
+    try:
+        result = start_openvpn_persistent_session(component, one_shot=True)
+    except Exception as exc:  # noqa: BLE001
+        return _error_result(component, str(exc), latency_ms=int((time.perf_counter() - started) * 1000))
+    if result.handle is None:
+        return CheckResult(
+            monitored_component_id=component.id,
+            checked_at=checked_at,
+            outcome=result.outcome.value,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            error_message=result.error_message,
+            details={"check_type": component.check_type, "log_tail": result.log_tail},
+        )
+    try:
+        check = run_openvpn_persistent_probe(
+            component, result.handle, speed_test_context=speed_test_context, one_shot=True,
+        )
+        check.checked_at = checked_at
+        check.latency_ms = int((time.perf_counter() - started) * 1000)
+        return check
+    except Exception as exc:  # noqa: BLE001
+        return _error_result(
+            component,
+            str(exc),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            log_tail=_read_tail(result.handle.log_path),
+        )
+    finally:
+        stop_openvpn_persistent_session(result.handle)
 
 
 def _run_openvpn_check(component: MonitoredComponent, *, speed_test_context: SpeedTestRunContext) -> CheckResult:
