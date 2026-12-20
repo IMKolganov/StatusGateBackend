@@ -9,6 +9,8 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.core.probe_defaults import default_probe_url
+from app.models.component_group import ComponentGroup
 from app.models.component_kind import OPENVPN_COMPONENT_KIND_ID
 from app.models.datagate_integration import DatagateIntegration
 from app.models.monitored_component import MonitoredComponent
@@ -343,6 +345,53 @@ class TestDatagateImportService:
         db_session.refresh(local)
         assert local.name == original_name
         assert local.datagate_server_id is None
+
+    def test_refresh_failure_on_linked_direct_server_is_warning(self, db_session: Session) -> None:
+        project = Project(name="DataGate", slug="dg", description=None, is_active=True)
+        db_session.add(project)
+        db_session.flush()
+        db_session.add(
+            DatagateIntegration(
+                project_id=project.id,
+                base_url="https://api.datagateapp.com",
+                client_id="cid",
+                client_secret=encrypt_client_secret("sec"),
+            )
+        )
+        stored = {"config_text": "proto tcp\nremote cy.example.com 443\n"}
+        local = MonitoredComponent(
+            project_id=project.id,
+            component_kind_id=OPENVPN_COMPONENT_KIND_ID,
+            name="Cyprus",
+            slug="cyprus",
+            check_url="https://probe.example",
+            check_type="openvpn",
+            check_config=dict(stored),
+            timeout_seconds=60,
+            connection_mode="persistent",
+            datagate_server_id=1,
+        )
+        db_session.add(local)
+        db_session.commit()
+
+        mock_client = MagicMock()
+        mock_client.list_servers.return_value = [
+            DataGateServer(id=1, server_type=0, server_name="Cyprus", host="cy.example.com", port=443, proto="tcp")
+        ]
+        mock_client.enrich_server.side_effect = lambda s: s
+        mock_client.ensure_config_text.side_effect = DataGateApiError("timed out", status_code=504)
+
+        service = DatagateIntegrationService(db_session)
+        service._client = MagicMock(return_value=mock_client)  # type: ignore[method-assign]
+
+        result = service.import_servers(
+            project.id,
+            DatagateImportRequest(sync_names=True, refresh_configs=True, import_new=False),
+        )
+        assert result.errors == 0
+        assert any("config_refresh_skipped" in item.action for item in result.items)
+        db_session.refresh(local)
+        assert local.check_config == stored
 
     @pytest.mark.parametrize(
         ("wss_advertised", "wss_available", "uses_wss"),
@@ -814,6 +863,90 @@ class TestDatagateImportService:
         db_session.refresh(local)
         assert local.is_active is True
         assert local.datagate_server_id == 75
+
+
+class TestDatagateGroupImport:
+    def _project(self, db_session: Session) -> Project:
+        project = Project(name="DataGate", slug="dg", description=None, is_active=True)
+        db_session.add(project)
+        db_session.flush()
+        db_session.add(
+            DatagateIntegration(
+                project_id=project.id,
+                base_url="https://api.datagateapp.com",
+                client_id="cid",
+                client_secret=encrypt_client_secret("sec"),
+            )
+        )
+        db_session.commit()
+        return project
+
+    def _import(self, db_session: Session, project: Project, servers: list[DataGateServer]) -> None:
+        mock_client = MagicMock()
+        mock_client.list_servers.return_value = servers
+        mock_client.enrich_server.side_effect = lambda s: s
+        mock_client.ensure_config_text.return_value = "client\nproto tcp\n"
+        service = DatagateIntegrationService(db_session)
+        service._client = MagicMock(return_value=mock_client)  # type: ignore[method-assign]
+        service.import_servers(
+            project.id,
+            DatagateImportRequest(sync_names=True, refresh_configs=True, import_new=True),
+        )
+
+    def test_creates_groups_and_matches_existing_by_name(self, db_session: Session) -> None:
+        project = self._project(db_session)
+        existing = ComponentGroup(project_id=project.id, name="\U0001f1eb\U0001f1ee Helsinki", slug="helsinki", sort_order=10)
+        db_session.add(existing)
+        db_session.commit()
+
+        self._import(
+            db_session,
+            project,
+            [
+                DataGateServer(id=1, server_type=0, server_name="Helsinki 5", proto="tcp", group_id=7, group_name="Helsinki"),
+                DataGateServer(id=2, server_type=0, server_name="Madrid 9", proto="tcp", group_id=8, group_name="Madrid"),
+                DataGateServer(id=3, server_type=0, server_name="Lonely", proto="tcp"),
+            ],
+        )
+
+        by_dg = {c.datagate_server_id: c for c in db_session.query(MonitoredComponent).all()}
+        assert by_dg[1].group_id == existing.id
+        madrid = db_session.query(ComponentGroup).filter_by(project_id=project.id, name="Madrid").one()
+        assert by_dg[2].group_id == madrid.id
+        assert by_dg[3].group_id is None
+        assert db_session.query(ComponentGroup).filter_by(project_id=project.id).count() == 2
+
+    def test_does_not_overwrite_manual_group(self, db_session: Session) -> None:
+        project = self._project(db_session)
+        manual = ComponentGroup(project_id=project.id, name="Manual", slug="manual", sort_order=10)
+        db_session.add(manual)
+        db_session.flush()
+        db_session.add(
+            MonitoredComponent(
+                project_id=project.id,
+                component_kind_id=OPENVPN_COMPONENT_KIND_ID,
+                name="Madrid 9",
+                slug="madrid-9",
+                check_url="https://probe.example",
+                check_type="openvpn",
+                check_config={"config_text": "proto tcp\nremote m.example.com 443\n"},
+                timeout_seconds=60,
+                connection_mode="persistent",
+                datagate_server_id=2,
+                group_id=manual.id,
+            )
+        )
+        db_session.commit()
+
+        self._import(
+            db_session,
+            project,
+            [DataGateServer(id=2, server_type=0, server_name="Madrid 9", proto="tcp", group_id=8, group_name="Madrid")],
+        )
+
+        component = db_session.query(MonitoredComponent).filter_by(datagate_server_id=2).one()
+        assert component.group_id == manual.id
+        assert db_session.query(ComponentGroup).filter_by(project_id=project.id, name="Madrid").count() == 0
 
 
 class TestDatagateRemovedAuth:

@@ -18,6 +18,7 @@ from app.cqrs.commands.datagate import DatagateIntegrationCommandHandler
 from app.cqrs.commands.monitored_components import MonitoredComponentCommandHandler
 from app.cqrs.queries.datagate import DatagateIntegrationQueryHandler
 from app.cqrs.queries.projects import ProjectQueryHandler
+from app.models.component_group import ComponentGroup
 from app.models.component_kind import OPENVPN_COMPONENT_KIND_ID, XRAY_COMPONENT_KIND_ID
 from app.models.datagate_integration import DatagateIntegration
 from app.models.entity_change_log import EntityChangeLog
@@ -80,6 +81,11 @@ def _should_reset_vpn_probe_url(check_url: str | None, api_url: str | None) -> b
 def _slugify(value: str, fallback: str = "service") -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return slug[:100] or fallback
+
+
+def _group_key(name: str) -> str:
+    """Compare group names ignoring flag emoji, punctuation, spacing and case."""
+    return re.sub(r"[\W_]+", "", name).casefold()
 
 
 def _preferred_new_slug(server: DataGateServer) -> str:
@@ -498,6 +504,7 @@ class DatagateIntegrationService:
         items: list[DatagateImportItemResult] = []
         created = updated = skipped = errors = deactivated = deleted = 0
         reserved_slugs = {c.slug for c in components}
+        group_pairs: list[tuple[DataGateServer, MonitoredComponent]] = []
 
         for match in matched:
             component = by_id.get(match.component.id)
@@ -519,10 +526,11 @@ class DatagateIntegrationService:
                             xray=match.server.check_type == "xray",
                         )
                     except DataGateApiError as exc:
-                        # Direct (non-WSS) servers may be unreachable for config fetch; keep the
-                        # stored config instead of degrading the whole sync to partial_error.
+                        # Already-linked direct (non-WSS) servers may be unreachable for config fetch;
+                        # keep the stored config instead of degrading the whole sync to partial_error.
                         has_config = bool((component.check_config or {}).get("config_text"))
-                        if wss_url or not has_config:
+                        already_linked = component.datagate_server_id == match.server.id
+                        if wss_url or not has_config or not already_linked:
                             raise
                         refresh_warning = public_error_message(exc)
 
@@ -565,6 +573,7 @@ class DatagateIntegrationService:
                     action_parts.append("linked")
                 self._component_commands.update(component, commit=False)
                 updated += 1
+                group_pairs.append((match.server, component))
                 items.append(
                     DatagateImportItemResult(
                         server_id=match.server.id,
@@ -665,6 +674,7 @@ class DatagateIntegrationService:
                         )
                         continue
                     created += 1
+                    group_pairs.append((server, component))
                     items.append(
                         DatagateImportItemResult(
                             server_id=server.id,
@@ -705,6 +715,8 @@ class DatagateIntegrationService:
                         action="skipped_new",
                     )
                 )
+
+        self._apply_groups(project_id, group_pairs, items)
 
         # Cleanup uses the full enabled DG list — never the partial server_ids selection.
         enabled_ids = {s.id for s in all_servers}
@@ -852,6 +864,59 @@ class DatagateIntegrationService:
             deleted=deleted,
             batch_id=batch_id,
         )
+
+    def _apply_groups(
+        self,
+        project_id: UUID,
+        pairs: list[tuple[DataGateServer, MonitoredComponent]],
+        items: list[DatagateImportItemResult],
+    ) -> int:
+        """Import DataGate Monitor server groups (one-way).
+
+        Only services without a group are assigned, so groups set by hand are never
+        overwritten. Existing groups are matched by name (ignoring emoji/punctuation/case);
+        missing ones are created. Groups are never deleted.
+        """
+        wanted = [(s, c) for s, c in pairs if s.group_name and c.group_id is None]
+        if not wanted:
+            return 0
+        groups = list(self._session.scalars(select(ComponentGroup).where(ComponentGroup.project_id == project_id)))
+        by_key = {_group_key(g.name): g for g in groups}
+        used_slugs = {g.slug for g in groups}
+        next_sort = max((g.sort_order for g in groups), default=0)
+        item_by_server = {item.server_id: item for item in items}
+        assigned = 0
+        for server, component in wanted:
+            name = (server.group_name or "").strip()
+            key = _group_key(name)
+            if not key:
+                continue
+            group = by_key.get(key)
+            if group is None:
+                base = _slugify(name, fallback="group")
+                slug, n = base, 2
+                while slug in used_slugs:
+                    slug = f"{base[:90]}-{n}"
+                    n += 1
+                next_sort += 10
+                group = ComponentGroup(
+                    project_id=project_id,
+                    name=name[:255],
+                    slug=slug,
+                    sort_order=next_sort,
+                    is_active=True,
+                )
+                self._session.add(group)
+                self._session.flush()
+                by_key[key] = group
+                used_slugs.add(slug)
+            component.group_id = group.id
+            assigned += 1
+            item = item_by_server.get(server.id)
+            if item is not None:
+                note = f"group={group.name}"
+                item.message = f"{item.message}; {note}" if item.message else note
+        return assigned
 
     def run_auto_sync(
         self,
