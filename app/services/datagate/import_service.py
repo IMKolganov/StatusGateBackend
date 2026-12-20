@@ -509,15 +509,26 @@ class DatagateIntegrationService:
                 previous_wss_url = (component.check_config or {}).get("wss_url")
                 wss_url = match.server.preferred_wss_url(previous_wss_url)
                 # Fetch config before mutating ORM state so failures leave the row unchanged.
+                refresh_warning: str | None = None
                 if payload.refresh_configs:
-                    config_text = client.ensure_config_text(
-                        vpn_server_id=match.server.id,
-                        common_name=cn,
-                        external_id=external_id,
-                        xray=match.server.check_type == "xray",
-                    )
+                    try:
+                        config_text = client.ensure_config_text(
+                            vpn_server_id=match.server.id,
+                            common_name=cn,
+                            external_id=external_id,
+                            xray=match.server.check_type == "xray",
+                        )
+                    except DataGateApiError as exc:
+                        # Direct (non-WSS) servers may be unreachable for config fetch; keep the
+                        # stored config instead of degrading the whole sync to partial_error.
+                        has_config = bool((component.check_config or {}).get("config_text"))
+                        if wss_url or not has_config:
+                            raise
+                        refresh_warning = public_error_message(exc)
 
                 action_parts: list[str] = []
+                if refresh_warning:
+                    action_parts.append("config_refresh_skipped")
                 if not component.is_active:
                     component.is_active = True
                     action_parts.append("reactivated")
@@ -560,6 +571,7 @@ class DatagateIntegrationService:
                         server_name=match.server.server_name,
                         action="+".join(action_parts),
                         component_id=component.id,
+                        message=refresh_warning,
                     )
                 )
             except DataGateApiError as exc:
