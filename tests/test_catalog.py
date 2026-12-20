@@ -329,3 +329,77 @@ class TestMonitoredComponentsApi:
             },
         )
         assert response.status_code == 404
+
+    def test_delete_component_purges_check_history(
+        self,
+        client: TestClient,
+        admin_headers: dict,
+        db_session: Session,
+    ) -> None:
+        project = _create_project(client, slug="delete-history")
+        kind = _create_kind(client, slug="delete-kind")
+        component = _create_component(
+            client,
+            project_id=project["id"],
+            kind_id=kind["id"],
+            slug="heavy-history",
+        )
+
+        for index in range(120):
+            db_session.add(
+                CheckResult(
+                    monitored_component_id=component["id"],
+                    outcome=CheckOutcome.UP.value,
+                    latency_ms=index,
+                    http_status_code=200,
+                )
+            )
+        db_session.commit()
+
+        response = client.delete(f"/api/admin/monitored-components/{component['id']}")
+        assert response.status_code == 204
+
+        assert db_session.get(MonitoredComponent, component["id"]) is None
+        remaining = db_session.scalar(
+            select(func.count()).select_from(CheckResult).where(
+                CheckResult.monitored_component_id == component["id"]
+            )
+        )
+        assert remaining == 0
+
+    def test_delete_component_purges_check_history(
+        self,
+        client: TestClient,
+        admin_headers: dict,
+        db_session: Session,
+    ) -> None:
+        project = _create_project(client, slug="delete-history")
+        kind = _create_kind(client, slug="delete-kind")
+        component = _create_component(
+            client,
+            project_id=project["id"],
+            kind_id=kind["id"],
+            slug="heavy-history",
+        )
+
+        for index in range(120):
+            db_session.add(
+                CheckResult(
+                    monitored_component_id=component["id"],
+                    outcome=CheckOutcome.UP.value,
+                    latency_ms=index,
+                    http_status_code=200,
+                )
+            )
+        db_session.commit()
+
+        response = client.delete(f"/api/admin/monitored-components/{component['id']}")
+        assert response.status_code == 204
+
+        assert db_session.get(MonitoredComponent, component["id"]) is None
+        remaining = db_session.scalar(
+            select(func.count()).select_from(CheckResult).where(
+                CheckResult.monitored_component_id == component["id"]
+            )
+        )
+        assert remaining == 0

@@ -7,14 +7,32 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import httpx
+
+from app.services.openvpn_wss import validate_wss_url
 
 logger = logging.getLogger(__name__)
 
 SERVER_TYPE_OPENVPN = 0
 SERVER_TYPE_XRAY = 1
+
+
+def _manager_supports_wss(proxy_url: str) -> bool | None:
+    # The DataGate proxy answers this to a plain HTTPS request before accepting a WebSocket.
+    # This can identify a working proxy on older nodes that announce isEnableWss=false.
+    try:
+        with httpx.stream("GET", proxy_url, timeout=2.0, follow_redirects=False) as response:
+            if response.status_code == 400:
+                body = next(response.iter_bytes(chunk_size=128), b"")
+                if body.strip() == b"WebSocket request required":
+                    return True
+            if response.status_code in {404, 405, 410}:
+                return False
+    except httpx.HTTPError:
+        pass
+    return None
 
 
 class DataGateApiError(Exception):
@@ -35,10 +53,30 @@ class DataGateServer:
     host: str | None = None
     port: int | None = None
     proto: str | None = None
+    is_enable_wss: bool = False
 
     @property
     def check_type(self) -> str:
         return "xray" if self.server_type == SERVER_TYPE_XRAY else "openvpn"
+
+    def preferred_wss_url(self, configured_url: str | None = None) -> str | None:
+        if self.check_type != "openvpn":
+            return None
+        try:
+            parsed = urlsplit(self.api_url or "")
+            if parsed.scheme != "https":
+                return configured_url
+            proxy = parsed._replace(path="/api/proxy", query="", fragment="")
+            endpoint = validate_wss_url(proxy._replace(scheme="wss").geturl())
+        except ValueError:
+            return configured_url
+
+        supported = _manager_supports_wss(proxy.geturl())
+        if supported is True or (supported is None and self.is_enable_wss):
+            return endpoint
+        if supported is False and configured_url == endpoint:
+            return None
+        return configured_url
 
 
 @dataclass
@@ -156,6 +194,7 @@ class DataGateClient:
                     is_disabled=bool(item.get("isDisabled", False)),
                     tags=[str(t) for t in (item.get("tags") or [])],
                     host=_host_from_api_url(item.get("apiUrl")),
+                    is_enable_wss=item.get("isEnableWss") is True,
                 )
             )
         return servers
