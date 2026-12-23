@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -63,6 +63,23 @@ def public_error_message(exc: BaseException) -> str:
         return "Database error while applying DataGate changes"
     text = str(exc).strip() or exc.__class__.__name__
     return text[:500]
+
+
+SYNC_RUNNING = "running"
+# A background run that never reported back (process restart/crash) stops blocking new runs after this.
+SYNC_STALE_AFTER = timedelta(minutes=15)
+
+
+def is_sync_running(integration: DatagateIntegration, *, now: datetime | None = None) -> bool:
+    """True while a background import/sync is in flight (and not stale)."""
+    if integration.last_sync_status != SYNC_RUNNING:
+        return False
+    started = integration.last_sync_started_at
+    if started is None:
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return (now or datetime.now(UTC)) - started < SYNC_STALE_AFTER
 
 
 def _normalize_url(value: str | None) -> str:
@@ -160,6 +177,7 @@ class DatagateIntegrationService:
             auto_sync_import_new=integration.auto_sync_import_new,
             auto_sync_deactivate_removed=integration.auto_sync_deactivate_removed,
             last_synced_at=integration.last_synced_at,
+            last_sync_started_at=integration.last_sync_started_at,
             last_sync_status=integration.last_sync_status,
             last_sync_error=integration.last_sync_error,
             last_sync_batch_id=integration.last_sync_batch_id,
@@ -924,6 +942,7 @@ class DatagateIntegrationService:
         *,
         source: str = "worker",
         actor_account_id: UUID | None = None,
+        batch_id: UUID | None = None,
     ) -> DatagateImportResponse:
         """Run the scheduled sync payload (also used by manual \"Run sync now\")."""
         integration = self.require_integration(project_id)
@@ -940,5 +959,78 @@ class DatagateIntegrationService:
             payload,
             source=source,
             actor_account_id=actor_account_id,
+            batch_id=batch_id,
             record_sync_status=True,
         )
+
+    def begin_background_run(self, project_id: UUID) -> UUID:
+        """Reserve the integration for a background import/sync and return its batch id.
+
+        Marks the integration as ``running`` so the UI can poll it. Raises 409 when a run is
+        already in flight (a run that stopped reporting is treated as stale after 15 minutes).
+        """
+        integration = self.require_integration(project_id)
+        if is_sync_running(integration):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A DataGate import/sync is already running for this project",
+            )
+        batch_id = uuid4()
+        integration.last_sync_status = SYNC_RUNNING
+        integration.last_sync_started_at = datetime.now(UTC)
+        integration.last_sync_error = None
+        integration.last_sync_batch_id = batch_id
+        self._integration_commands.save(integration, commit=True)
+        return batch_id
+
+    def execute_background_run(
+        self,
+        project_id: UUID,
+        batch_id: UUID,
+        *,
+        payload: DatagateImportRequest | None = None,
+        source: str = "api",
+        actor_account_id: UUID | None = None,
+    ) -> None:
+        """Run a reserved import (``payload``) or the scheduled sync (``payload is None``).
+
+        Never raises: the outcome is written to ``last_sync_status`` / ``last_sync_error`` and the
+        per-server result stays in the change log under ``batch_id``.
+        """
+        try:
+            if payload is None:
+                self.run_auto_sync(project_id, source=source, actor_account_id=actor_account_id, batch_id=batch_id)
+                return  # run_auto_sync records ok / partial_error / error itself
+            result = self.import_servers(
+                project_id,
+                payload,
+                source=source,
+                actor_account_id=actor_account_id,
+                batch_id=batch_id,
+                record_sync_status=False,
+            )
+            self._finish_background_run(
+                project_id,
+                batch_id,
+                status_value="ok" if result.errors == 0 else "partial_error",
+                error=None if result.errors == 0 else f"{result.errors} item error(s)",
+            )
+        except HTTPException as exc:
+            self._finish_background_run(project_id, batch_id, status_value="error", error=public_error_message(exc))
+        except Exception as exc:
+            logger.exception("DataGate background run failed for project=%s batch=%s", project_id, batch_id)
+            self._finish_background_run(project_id, batch_id, status_value="error", error=public_error_message(exc))
+
+    def _finish_background_run(self, project_id: UUID, batch_id: UUID, *, status_value: str, error: str | None) -> None:
+        """Leave the ``running`` state; does not touch ``last_synced_at`` (the auto-sync schedule)."""
+        try:
+            self._safe_rollback()
+            integration = self._integration_queries.get_by_project_id(project_id)
+            if integration is None or integration.last_sync_batch_id != batch_id:
+                return
+            integration.last_sync_status = status_value
+            integration.last_sync_error = error[:2000] if error else None
+            self._integration_commands.save(integration, commit=True)
+        except Exception:
+            logger.exception("Failed to persist DataGate background run result for project=%s", project_id)
+            self._safe_rollback()

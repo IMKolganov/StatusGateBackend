@@ -39,6 +39,7 @@ class DatagateIntegrationResponse(BaseModel):
     auto_sync_import_new: bool = False
     auto_sync_deactivate_removed: bool = False
     last_synced_at: datetime | None = None
+    last_sync_started_at: datetime | None = None
     last_sync_status: str | None = None
     last_sync_error: str | None = None
     last_sync_batch_id: UUID | None = None
@@ -115,6 +116,13 @@ class DatagateImportItemResult(BaseModel):
     action: str
     component_id: UUID | None = None
     message: str | None = None
+
+
+class DatagateJobStartResponse(BaseModel):
+    """Returned when an import/sync is accepted and runs in the background."""
+
+    batch_id: UUID
+    status: str = "running"
 
 
 class DatagateImportResponse(BaseModel):

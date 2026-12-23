@@ -28,7 +28,7 @@ def _script_directory() -> ScriptDirectory:
 
 def test_alembic_has_single_head() -> None:
     heads = _script_directory().get_heads()
-    assert heads == ["021"], f"expected single head 021, got {heads}"
+    assert heads == ["022"], f"expected single head 022, got {heads}"
 
 
 def test_alembic_revision_ids_are_unique() -> None:
@@ -132,7 +132,7 @@ def test_alembic_upgrade_head_on_empty_database() -> None:
 
         with engine.connect() as conn:
             version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "021"
+        assert version == "022"
 
         columns = {column["name"] for column in inspector.get_columns("monitored_components")}
         assert "speed_test_url_template" in columns
