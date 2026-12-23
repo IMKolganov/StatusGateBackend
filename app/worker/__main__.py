@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.database import SessionLocal
 from app.services.audit import audit_scope, clear_pending_for_session
-from app.services.datagate.import_service import DatagateIntegrationService, public_error_message
+from app.services.datagate.import_service import DatagateIntegrationService, is_sync_running, public_error_message
 from app.services.monitoring_service import HealthCheckRunner, MonitoringSettingsRepository
 from app.services.vpn_session_supervisor import VpnSessionSupervisor
 
@@ -21,6 +21,8 @@ def _list_due_project_ids(session) -> list:
     now = datetime.now(UTC)
     due = []
     for integration in service._integration_queries.list_auto_sync_enabled():
+        if is_sync_running(integration):
+            continue  # a manual background run is in flight
         interval = max(1, int(integration.auto_sync_interval_hours or 24))
         if integration.last_synced_at is None:
             due.append(integration.project_id)
