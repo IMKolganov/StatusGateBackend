@@ -392,6 +392,20 @@ class TestDatagateImportService:
         assert any("config_refresh_skipped" in item.action for item in result.items)
         db_session.refresh(local)
         assert local.check_config == stored
+        assert local.datagate_config_warning is not None
+        assert "outdated" in local.datagate_config_warning
+        assert "timed out" in local.datagate_config_warning
+
+        # A later successful refresh clears the warning.
+        mock_client.ensure_config_text.side_effect = None
+        mock_client.ensure_config_text.return_value = "proto tcp\nremote cy.example.com 443\nfresh\n"
+        service.import_servers(
+            project.id,
+            DatagateImportRequest(sync_names=True, refresh_configs=True, import_new=False),
+        )
+        db_session.refresh(local)
+        assert local.datagate_config_warning is None
+        assert local.check_config["config_text"].endswith("fresh\n")
 
     @pytest.mark.parametrize(
         ("wss_advertised", "wss_available", "uses_wss"),

@@ -555,6 +555,11 @@ class DatagateIntegrationService:
                 action_parts: list[str] = []
                 if refresh_warning:
                     action_parts.append("config_refresh_skipped")
+                    component.datagate_config_warning = (
+                        f"VPN profile was not refreshed from DataGate; the stored profile may be outdated: {refresh_warning}"
+                    )
+                elif config_text is not None:
+                    component.datagate_config_warning = None
                 if not component.is_active:
                     component.is_active = True
                     action_parts.append("reactivated")
