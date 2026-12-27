@@ -54,6 +54,8 @@ class DataGateServer:
     port: int | None = None
     proto: str | None = None
     is_enable_wss: bool = False
+    group_id: int | None = None
+    group_name: str | None = None
 
     @property
     def check_type(self) -> str:
@@ -195,6 +197,8 @@ class DataGateClient:
                     tags=[str(t) for t in (item.get("tags") or [])],
                     host=_host_from_api_url(item.get("apiUrl")),
                     is_enable_wss=item.get("isEnableWss") is True,
+                    group_id=item.get("groupId") if isinstance(item.get("groupId"), int) else None,
+                    group_name=(str(item["groupName"]).strip() or None) if item.get("groupName") else None,
                 )
             )
         return servers

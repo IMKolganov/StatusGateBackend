@@ -32,6 +32,16 @@ def normalize_name(value: str) -> str:
     return " ".join(text.split())
 
 
+def identity_name(value: str) -> str:
+    """Exact-name key for recognising a recreated server.
+
+    Unlike normalize_name it keeps non-Latin letters and protocol words, so different
+    services never collapse into one key and get their histories mixed.
+    """
+    text = unicodedata.normalize("NFKC", value or "").casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", text).split())
+
+
 def monitor_common_name(prefix: str, project_slug: str, server_id: int) -> str:
     safe_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "-", prefix.strip()) or "statusgate"
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", project_slug.strip()) or "project"
@@ -151,10 +161,32 @@ def _name_differs(server: DataGateServer, component: LocalVpnComponent) -> bool:
     return server.server_name.strip() != component.name.strip()
 
 
+def is_recreation_of(server: DataGateServer, component: LocalVpnComponent) -> bool:
+    """True when the server has the same type, name and protocol as the component."""
+    if server.check_type != component.check_type:
+        return False
+    name = identity_name(server.server_name)
+    if not name or name != identity_name(component.name):
+        return False
+    if server.check_type == "openvpn":
+        sp, lp = server_proto(server), local_proto(component)
+        if sp and lp and sp != lp:
+            return False
+    return True
+
+
 def match_servers(
     servers: list[DataGateServer],
     components: list[LocalVpnComponent],
+    *,
+    existing_server_ids: set[int] | None = None,
 ) -> PreviewBuckets:
+    """Match servers to components.
+
+    ``existing_server_ids`` is every server id DataGate still has (disabled ones too).
+    A component linked to an id outside it was orphaned by a deleted server, so a
+    recreated server with the same identity takes it over and keeps its history.
+    """
     matched: list[MatchResult] = []
     used_component_ids: set[UUID] = set()
     used_server_ids: set[int] = set()
@@ -183,6 +215,40 @@ def match_servers(
         )
         used_component_ids.add(component.id)
         used_server_ids.add(server.id)
+
+    # A recreated server gets a new id: hand it the component of its deleted predecessor.
+    if existing_server_ids:
+        # Newest predecessor first.
+        orphans = sorted(
+            (
+                c
+                for c in components
+                if c.datagate_server_id is not None and c.datagate_server_id not in existing_server_ids
+            ),
+            key=lambda c: c.datagate_server_id or 0,
+            reverse=True,
+        )
+        for server in servers:
+            if server.id in used_server_ids:
+                continue
+            component = next(
+                (c for c in orphans if c.id not in used_component_ids and is_recreation_of(server, c)),
+                None,
+            )
+            if component is None:
+                continue
+            matched.append(
+                MatchResult(
+                    server=server,
+                    component=component,
+                    score=100.0,
+                    name_differs=_name_differs(server, component),
+                    endpoint_match=score_pair(server, component)[1],
+                    already_linked=False,
+                )
+            )
+            used_component_ids.add(component.id)
+            used_server_ids.add(server.id)
 
     def _component_available(component: LocalVpnComponent) -> bool:
         if component.id in used_component_ids:
