@@ -39,7 +39,14 @@ from app.schemas.datagate import (
 )
 from app.services.audit import audit_scope, clear_pending_for_session, get_audit_context
 from app.services.datagate.client import DataGateApiError, DataGateClient, DataGateServer
-from app.services.datagate.matcher import LocalVpnComponent, match_servers, monitor_common_name, removed_linked_components
+from app.services.datagate.history import move_history
+from app.services.datagate.matcher import (
+    LocalVpnComponent,
+    is_recreation_of,
+    match_servers,
+    monitor_common_name,
+    removed_linked_components,
+)
 from app.services.datagate.secrets import decrypt_client_secret, encrypt_client_secret
 from app.services.datagate.url_validation import validate_datagate_base_url
 from app.services.catalog_service import MonitoredComponentService
@@ -357,12 +364,14 @@ class DatagateIntegrationService:
         try:
             integration = self.require_integration(project_id)
             client = self._client(integration)
-            servers = [client.enrich_server(s) for s in client.list_servers() if not s.is_disabled]
+            listed = client.list_servers()
+            servers = [client.enrich_server(s) for s in listed if not s.is_disabled]
 
             locals_ = [self._to_local(c) for c in self._vpn_components(project_id)]
-            buckets = match_servers(servers, locals_)
+            buckets = match_servers(servers, locals_, existing_server_ids={s.id for s in listed})
             enabled_ids = {s.id for s in servers}
-            removed = removed_linked_components(locals_, enabled_ids)
+            matched_ids = {m.component.id for m in buckets.matched}
+            removed = [c for c in removed_linked_components(locals_, enabled_ids) if c.id not in matched_ids]
             removed_ids = {c.id for c in removed}
 
             name_diffs = [m for m in buckets.matched if m.name_differs]
@@ -499,7 +508,8 @@ class DatagateIntegrationService:
         client = self._client(integration)
 
         try:
-            all_servers = [client.enrich_server(s) for s in client.list_servers() if not s.is_disabled]
+            listed = client.list_servers()
+            all_servers = [client.enrich_server(s) for s in listed if not s.is_disabled]
         except DataGateApiError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -513,7 +523,8 @@ class DatagateIntegrationService:
         before_snapshot = [_component_snapshot(c) for c in components]
         locals_ = [self._to_local(c) for c in components]
         # Match only selected servers so unselected DG servers cannot steal local components.
-        buckets = match_servers(servers, locals_)
+        existing_ids = {s.id for s in listed}
+        buckets = match_servers(servers, locals_, existing_server_ids=existing_ids)
         matched = buckets.matched
         new_servers = buckets.new_servers
 
@@ -532,10 +543,14 @@ class DatagateIntegrationService:
                 cn = monitor_common_name(integration.monitor_cn_prefix, project.slug, match.server.id)
                 config_text: str | None = None
                 previous_wss_url = (component.check_config or {}).get("wss_url")
-                wss_url = match.server.preferred_wss_url(previous_wss_url)
+                # Taking over from a deleted server: its profile and WSS URL are dead.
+                recreated = (
+                    component.datagate_server_id is not None and component.datagate_server_id not in existing_ids
+                )
+                wss_url = match.server.preferred_wss_url(None if recreated else previous_wss_url)
                 # Fetch config before mutating ORM state so failures leave the row unchanged.
                 refresh_warning: str | None = None
-                if payload.refresh_configs:
+                if payload.refresh_configs or recreated:
                     try:
                         config_text = client.ensure_config_text(
                             vpn_server_id=match.server.id,
@@ -553,6 +568,8 @@ class DatagateIntegrationService:
                         refresh_warning = public_error_message(exc)
 
                 action_parts: list[str] = []
+                if recreated:
+                    action_parts.append("recreated_server")
                 if refresh_warning:
                     action_parts.append("config_refresh_skipped")
                     component.datagate_config_warning = (
@@ -740,10 +757,13 @@ class DatagateIntegrationService:
                 )
 
         self._apply_groups(project_id, group_pairs, items)
+        self._merge_orphaned_history(project_id, group_pairs, existing_ids, items)
 
         # Cleanup uses the full enabled DG list — never the partial server_ids selection.
         enabled_ids = {s.id for s in all_servers}
-        removed_locals = removed_linked_components(locals_, enabled_ids)
+        # A component taken over by a recreated server is not removed, even if its refresh failed.
+        matched_ids = {m.component.id for m in matched}
+        removed_locals = [c for c in removed_linked_components(locals_, enabled_ids) if c.id not in matched_ids]
         do_delete = payload.delete_removed
         do_deactivate = payload.deactivate_removed
 
@@ -940,6 +960,36 @@ class DatagateIntegrationService:
                 note = f"group={group.name}"
                 item.message = f"{item.message}; {note}" if item.message else note
         return assigned
+
+    def _merge_orphaned_history(
+        self,
+        project_id: UUID,
+        pairs: list[tuple[DataGateServer, MonitoredComponent]],
+        existing_ids: set[int],
+        items: list[DatagateImportItemResult],
+    ) -> None:
+        """Fold history split across earlier incarnations of a server into its current component."""
+        current_ids = {component.id for _, component in pairs}
+        orphans = [
+            c
+            for c in self._vpn_components(project_id)
+            if c.id not in current_ids
+            and c.datagate_server_id is not None
+            and c.datagate_server_id not in existing_ids
+        ]
+        item_by_server = {item.server_id: item for item in items}
+        for server, component in pairs:
+            moved = 0
+            for orphan in [o for o in orphans if is_recreation_of(server, self._to_local(o))]:
+                orphans.remove(orphan)
+                moved += move_history(self._session, source=orphan, target=component)
+                if orphan.is_active:
+                    orphan.is_active = False
+                    self._component_commands.update(orphan, commit=False)
+            item = item_by_server.get(server.id)
+            if moved and item is not None:
+                note = f"history_merged={moved}"
+                item.message = f"{item.message}; {note}" if item.message else note
 
     def run_auto_sync(
         self,
